@@ -30,26 +30,45 @@ Monitor::new()
 
 That alone brings the worker back. There is one catch.
 
-## Add a small pause between restarts
+## Wait for the connection before restarting
 
-When the worker comes back under the same name, the backend may still remember the old one for a little while
-and turn the new one away. The Monitor then tries again straight away, and again, very fast, until the old
-registration expires. Nothing breaks, but it burns CPU and hammers Redis for that time.
+`before_start` runs right before the worker starts, so it is the place to make the restart wait until Redis is
+actually back. The connection from `apalis_redis::connect` is a `ConnectionManager`, which reconnects in the
+background, and any command sent on it waits for that reconnect. So `before_start` can just send `PING` until
+it gets an answer, backing off a little between tries.
 
-The fix is to wait a bit before each restart, and wait a little longer each time. `before_start` runs right
-before the worker starts, so that's the place for it. The closure passed to `register` receives the restart
-count, which is handy for the delay:
+There is one more catch. Once Redis is back, it may still remember the old worker under the same name for a
+little while and turn the new one away. Without a pause, the Monitor restarts again straight away, and again,
+very fast, until the old registration expires. Nothing breaks, but it burns CPU and hammers Redis. The closure
+passed to `register` receives the restart count, so the restart can also wait a bit longer each time:
 
 ```rust
 Monitor::new()
     .register(move |restarts| {
-        let backend = RedisStorage::new(conn.clone()).before_start(move |_| async move {
-            // 100 ms, 200 ms, 400 ms ... up to 5 s
-            if restarts > 0 {
-                let ms = (100u64 << (restarts - 1).min(16)).min(5_000);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+        let ping_conn = conn.clone();
+        let backend = RedisStorage::new(conn.clone()).before_start(move |_| {
+            let mut conn = ping_conn.clone();
+            async move {
+                // Wait for Redis: a command on a ConnectionManager awaits any
+                // reconnect in progress, so keep sending PING until it answers.
+                let mut wait_ms = 100;
+                loop {
+                    let res: redis::RedisResult<String> =
+                        redis::cmd("PING").query_async(&mut conn).await;
+                    if res.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    wait_ms = (wait_ms * 2).min(5_000);
+                }
+                // Redis is up; back off on repeated restarts so the Monitor doesn't spin
+                // while the old registration times out. 100 ms, 200 ms, 400 ms ... up to 5 s.
+                if restarts > 0 {
+                    let ms = (100u64 << (restarts - 1).min(16)).min(5_000);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Ok(())
             }
-            Ok(())
         });
         WorkerBuilder::new("emails")
             .backend(backend)
