@@ -89,6 +89,10 @@ Monitor::new()
 If Redis stays down longer than the limit, `before_start` returns the error, the Monitor logs it and restarts
 the worker, and the wait starts again.
 
+Jobs the old worker had in flight are not lost: once it has missed enough heartbeats to count as orphaned
+(`heartbeat_interval` × `missed_heartbeats`, 5 minutes by default), a live worker puts them back on the queue and
+they run again. If 5 minutes is too long for you, lower those two settings in the storage `Config`.
+
 With this in place, a Redis outage costs one restart (plus one per 30 s that Redis stays down) instead of
 thousands, and the worker picks up where it left off.
 
